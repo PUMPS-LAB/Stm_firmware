@@ -1,0 +1,12 @@
+../Core/Src/spi_master.c:45:13:SPI_CS_Low	8	static
+../Core/Src/spi_master.c:54:13:SPI_CS_High	8	static
+../Core/Src/spi_master.c:68:16:SPI_IsReady	8	static
+../Core/Src/spi_master.c:83:6:SPI_Master_Init	8	static
+../Core/Src/spi_master.c:107:9:SPI_Master_Start	16	static
+../Core/Src/spi_master.c:146:6:SPI_Master_Process	16	static
+../Core/Src/spi_master.c:225:6:HAL_SPI_TxRxCpltCallback	16	static
+../Core/Src/spi_master.c:240:6:HAL_SPI_ErrorCallback	16	static
+../Core/Src/spi_master.c:255:17:SPI_Master_GetState	4	static
+../Core/Src/spi_master.c:261:9:SPI_Master_IsBusy	4	static
+../Core/Src/spi_master.c:271:9:SPI_Master_HasError	4	static
+../Core/Src/spi_master.c:277:6:SPI_Master_ClearError	8	static
