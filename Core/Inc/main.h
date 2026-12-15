@@ -64,12 +64,12 @@ void Error_Handler(void);
 #define VBUS_SENSE_GPIO_Port GPIOC
 #define UCPD_FLT_Pin GPIO_PIN_14
 #define UCPD_FLT_GPIO_Port GPIOB
-#define SPI_READY_Pin GPIO_PIN_8
-#define SPI_READY_GPIO_Port GPIOA
 #define UCPD_DBn_Pin GPIO_PIN_5
 #define UCPD_DBn_GPIO_Port GPIOB
 #define SPI_CS_Pin GPIO_PIN_6
 #define SPI_CS_GPIO_Port GPIOB
+#define SPI_READY_GPIO_Port GPIOA
+#define SPI_READY_Pin GPIO_PIN_8
 
 /* USER CODE BEGIN Private defines */
 

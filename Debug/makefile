@@ -61,8 +61,8 @@ all: main-build
 main-build: stm32_firmware.elf secondary-outputs
 
 # Tool invocations
-stm32_firmware.elf stm32_firmware.map: $(OBJS) $(USER_OBJS) C:\Users\khals\Desktop\test_communication\stm32_firmware\STM32U5A5ZJTXQ_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-gcc -o "stm32_firmware.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m33 -T"C:\Users\khals\Desktop\test_communication\stm32_firmware\STM32U5A5ZJTXQ_FLASH.ld" --specs=nosys.specs -Wl,-Map="stm32_firmware.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv5-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
+stm32_firmware.elf stm32_firmware.map: $(OBJS) $(USER_OBJS) /home/yassine-allouch/pumps-lab/stm32_firmware/Stm_firmware/STM32U5A5ZJTXQ_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-gcc -o "stm32_firmware.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m33 -T"/home/yassine-allouch/pumps-lab/stm32_firmware/Stm_firmware/STM32U5A5ZJTXQ_FLASH.ld" --specs=nosys.specs -Wl,-Map="stm32_firmware.map" -Wl,--gc-sections -static -z noexecstack --specs=nano.specs -mfpu=fpv5-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 

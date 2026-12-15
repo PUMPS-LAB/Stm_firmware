@@ -21,9 +21,10 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "spi_master.h"
 
-uint8_t test_data[SPI_BLOCK_SIZE];
+#include "spi_master.h"
+#include <stdio.h>
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -33,6 +34,9 @@ uint8_t test_data[SPI_BLOCK_SIZE];
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+#define TEST_BLOCK_COUNT     10000U
+#define TEST_BLOCK_DELAY_MS     20U
 
 /* USER CODE END PD */
 
@@ -46,12 +50,20 @@ uint8_t test_data[SPI_BLOCK_SIZE];
 COM_InitTypeDef BspCOMInit;
 
 SPI_HandleTypeDef hspi1;
-DMA_HandleTypeDef handle_GPDMA1_Channel1;
 DMA_HandleTypeDef handle_GPDMA1_Channel0;
 
 PCD_HandleTypeDef hpcd_USB_OTG_HS;
 
 /* USER CODE BEGIN PV */
+
+static uint8_t test_data[SPI_BLOCK_SIZE];
+
+static uint32_t test_sequence = 0U;
+static uint32_t completed_blocks = 0U;
+static uint32_t last_done_tick = 0U;
+
+static bool test_in_flight = false;
+static bool test_failed = false;
 
 /* USER CODE END PV */
 
@@ -69,6 +81,28 @@ static void MX_USB_OTG_HS_PCD_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+static void PrepareTestBlock(uint32_t sequence)
+{
+    /*
+     * Bytes 0-3 contain the sequence number,
+     * serialized in little-endian format.
+     */
+
+    test_data[0] = (uint8_t)(sequence);
+    test_data[1] = (uint8_t)(sequence >> 8);
+    test_data[2] = (uint8_t)(sequence >> 16);
+    test_data[3] = (uint8_t)(sequence >> 24);
+
+    /*
+     * Remaining bytes contain a deterministic pattern.
+     */
+
+    for (uint16_t i = 4U; i < SPI_BLOCK_SIZE; i++)
+    {
+        test_data[i] = (uint8_t)(i + sequence);
+    }
+}
 
 /* USER CODE END 0 */
 
@@ -110,16 +144,11 @@ int main(void)
   MX_USB_OTG_HS_PCD_Init();
   /* USER CODE BEGIN 2 */
 
-  SPI_Master_Init();
-  for (uint16_t i = 0; i < SPI_BLOCK_SIZE; i++) // PREPARE TEST DATA
-  {
-      test_data[i] = i & 0xFF;
-  }
-  if (!SPI_Master_Start(test_data, SPI_BLOCK_SIZE)) //changes the state to: SPI_MASTER_WAIT_READY_LOW
+  if (!SPI_Master_Init())
   {
       Error_Handler();
   }
-  SPI_Master_Process();
+
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -130,7 +159,7 @@ int main(void)
   /* Initialize USER push-button, will be used to trigger an interrupt each time it's pressed.*/
   BSP_PB_Init(BUTTON_USER, BUTTON_MODE_EXTI);
 
-  /* Initialize COM1 port (115200, 8 bits (7-bit data + 1 stop bit), no parity */
+  /* Initialize COM1 port (115200, 8 data bits, 1 stop bit, no parity) */
   BspCOMInit.BaudRate   = 115200;
   BspCOMInit.WordLength = COM_WORDLENGTH_8B;
   BspCOMInit.StopBits   = COM_STOPBITS_1;
@@ -147,21 +176,92 @@ int main(void)
   {
     /* USER CODE END WHILE */
 
-    /* USER CODE BEGIN 3 */
+	  /* USER CODE BEGIN 3 */
+
 	  SPI_Master_Process();
-//	    SPI_Master_Process();
-//
-//	    if (SPI_Master_GetState() == SPI_MASTER_COMPLETE)
-//	    {
-//	        // Transfer completed successfully.
-//
-//	        // Start another block when new data is available.
-//	    }
-//
-//	    if (SPI_Master_HasError())
-//	    {
-//	        // Handle communication error.
-//	    }
+
+
+	  /* Handle communication failure */
+
+	  if (SPI_Master_HasError() && !test_failed)
+	  {
+	      SPI_MasterDiagnostics diag =
+	          SPI_Master_GetDiagnostics();
+
+	      printf(
+	          "SPI ERROR: %u | HAL: 0x%08lX "
+	          "| Start: %lu | Abort: %lu\r\n",
+
+	          (unsigned int)diag.error,
+	          (unsigned long)diag.hal_error,
+	          (unsigned long)diag.start_status,
+	          (unsigned long)diag.abort_status
+	      );
+
+	      test_failed = true;
+	  }
+
+
+	  /* Handle completed transaction */
+
+	  if (test_in_flight &&
+	      SPI_Master_GetState() == SPI_MASTER_COMPLETE)
+	  {
+	      test_in_flight = false;
+
+	      completed_blocks++;
+
+	      last_done_tick = HAL_GetTick();
+
+	      if ((completed_blocks % 100U) == 0U)
+	      {
+	          printf(
+	              "Locally completed blocks: %lu\r\n",
+	              (unsigned long)completed_blocks
+	          );
+	      }
+
+	      if (completed_blocks == TEST_BLOCK_COUNT)
+	      {
+	          printf(
+	              "SPI master test finished: %lu blocks\r\n",
+	              (unsigned long)completed_blocks
+	          );
+	      }
+	  }
+
+
+	  /* Submit the next test block */
+
+	  if (!test_failed &&
+	      !test_in_flight &&
+	      test_sequence < TEST_BLOCK_COUNT)
+	  {
+	      if ((test_sequence == 0U) ||
+	          ((uint32_t)(HAL_GetTick() - last_done_tick)
+	           >= TEST_BLOCK_DELAY_MS))
+	      {
+	          PrepareTestBlock(test_sequence);
+
+	          if (SPI_Master_Start(
+	                  test_data,
+	                  SPI_BLOCK_SIZE
+	              ))
+	          {
+	              test_in_flight = true;
+
+	              test_sequence++;
+	          }
+	          else
+	          {
+	              printf("SPI submission rejected\r\n");
+
+	              test_failed = true;
+	          }
+	      }
+	  }
+
+
   }
   /* USER CODE END 3 */
 }
@@ -261,8 +361,6 @@ static void MX_GPDMA1_Init(void)
   /* GPDMA1 interrupt Init */
     HAL_NVIC_SetPriority(GPDMA1_Channel0_IRQn, 5, 0);
     HAL_NVIC_EnableIRQ(GPDMA1_Channel0_IRQn);
-    HAL_NVIC_SetPriority(GPDMA1_Channel1_IRQn, 5, 0);
-    HAL_NVIC_EnableIRQ(GPDMA1_Channel1_IRQn);
 
   /* USER CODE BEGIN GPDMA1_Init 1 */
 
@@ -325,7 +423,7 @@ static void MX_SPI1_Init(void)
   /* SPI1 parameter configuration*/
   hspi1.Instance = SPI1;
   hspi1.Init.Mode = SPI_MODE_MASTER;
-  hspi1.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi1.Init.Direction = SPI_DIRECTION_2LINES_TXONLY;
   hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
   hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
   hspi1.Init.CLKPhase = SPI_PHASE_2EDGE;
@@ -335,7 +433,7 @@ static void MX_SPI1_Init(void)
   hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
   hspi1.Init.CRCPolynomial = 0x7;
-  hspi1.Init.NSSPMode = SPI_NSS_PULSE_DISABLE;
+  hspi1.Init.NSSPMode = SPI_NSS_PULSE_ENABLE;
   hspi1.Init.NSSPolarity = SPI_NSS_POLARITY_LOW;
   hspi1.Init.FifoThreshold = SPI_FIFO_THRESHOLD_01DATA;
   hspi1.Init.MasterSSIdleness = SPI_MASTER_SS_IDLENESS_00CYCLE;
@@ -439,11 +537,11 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : SPI_READY_Pin */
-  GPIO_InitStruct.Pin = SPI_READY_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(SPI_READY_GPIO_Port, &GPIO_InitStruct);
+  /*Configure GPIO pin : PA8 */
+  GPIO_InitStruct.Pin = GPIO_PIN_8;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PA15 */
   GPIO_InitStruct.Pin = GPIO_PIN_15;
@@ -464,6 +562,10 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
   HAL_GPIO_Init(SPI_CS_GPIO_Port, &GPIO_InitStruct);
+
+  /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI8_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(EXTI8_IRQn);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 

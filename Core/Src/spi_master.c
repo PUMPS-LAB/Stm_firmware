@@ -1,147 +1,355 @@
-
 #include "spi_master.h"
+#include "main.h"
+
 #include <string.h>
 #include <stddef.h>
-/*
- * CubeMX generated SPI handle.
- * GPDMA TX and RX are linked to hspi1 by CubeMX.
- */
+
+
+/* ======================================================
+   CONFIGURATION
+====================================================== */
+
+#define SPI_READY_TIMEOUT_MS       1000U
+#define SPI_TRANSFER_TIMEOUT_MS      50U
+
 extern SPI_HandleTypeDef hspi1;
 
-/*
- * STM32 GPIO configuration
- */
-#define SPI_READY_PORT       GPIOA
-#define SPI_READY_PIN        GPIO_PIN_8
 
-#define SPI_CS_PORT          GPIOB
-#define SPI_CS_PIN           GPIO_PIN_5
-static uint8_t first_transfer = 1;
+/* ======================================================
+   DMA BUFFER
+====================================================== */
+
 /*
- * Buffers
+ * Internal SRAM buffer.
  *
- * STM32U5 has a data cache.
- * These buffers must be aligned and cache coherency
- * must be handled if they are placed in cacheable RAM.
+ * Owned by the driver while a transaction is pending
+ * or active.
+ *
+ * No data-cache maintenance is required for this
+ * internal SRAM buffer in the current U5A5 setup.
  */
+
 static uint8_t spi_tx_buffer[SPI_BLOCK_SIZE]
     __attribute__((aligned(32)));
 
-static uint8_t spi_rx_buffer[SPI_BLOCK_SIZE]
-    __attribute__((aligned(32)));
-
-static volatile SPI_MasterState spi_state = SPI_MASTER_IDLE;
-
-static volatile uint8_t spi_error = 0;
-static volatile uint8_t spi_complete = 0;
-
-static uint16_t current_length = 0;
 
 
-/* -------------------------------------------------------
-   CS CONTROL
-------------------------------------------------------- */
 
-static void SPI_CS_Low(void)
+/* ======================================================
+   MAIN CONTEXT VARIABLES
+====================================================== */
+
+static SPI_MasterState spi_state = SPI_MASTER_ERROR;
+
+static uint32_t state_enter_tick = 0U;
+
+static bool init_called = false;
+
+static SPI_MasterDiagnostics diagnostics;
+
+
+/* ======================================================
+   INTERRUPT-SHARED VARIABLES
+====================================================== */
+
+/*
+ * READY credit:
+ *
+ * 1 = A new READY authorization may be consumed.
+ * 0 = Previous authorization has already been consumed.
+ *
+ * Restored by the READY falling-edge interrupt.
+ */
+
+static volatile uint8_t ready_credit = 0U;
+
+/* SPI completion and error events */
+
+static volatile uint8_t irq_complete = 0U;
+static volatile uint8_t irq_failed = 0U;
+
+static volatile uint32_t irq_hal_error = 0U;
+
+
+/* ======================================================
+   GPIO HELPERS
+====================================================== */
+
+static inline void SPI_CS_Low(void)
 {
     HAL_GPIO_WritePin(
-        SPI_CS_PORT,
-        SPI_CS_PIN,
+        SPI_CS_GPIO_Port,
+        SPI_CS_Pin,
         GPIO_PIN_RESET
     );
 }
 
-static void SPI_CS_High(void)
+
+static inline void SPI_CS_High(void)
 {
     HAL_GPIO_WritePin(
-        SPI_CS_PORT,
-        SPI_CS_PIN,
+        SPI_CS_GPIO_Port,
+        SPI_CS_Pin,
         GPIO_PIN_SET
     );
 }
 
 
-/* -------------------------------------------------------
-   READY INPUT
-------------------------------------------------------- */
-
-static uint8_t SPI_IsReady(void)
+static inline bool SPI_IsReady(void)
 {
-    return (
-        HAL_GPIO_ReadPin(
-            SPI_READY_PORT,
-            SPI_READY_PIN
-        ) == GPIO_PIN_SET
-    );
+    return HAL_GPIO_ReadPin(
+        SPI_READY_GPIO_Port,
+        SPI_READY_Pin
+    ) == GPIO_PIN_SET;
 }
 
 
-/* -------------------------------------------------------
-   INITIALIZATION
-------------------------------------------------------- */
+/* ======================================================
+   STATE MANAGEMENT
+====================================================== */
 
-void SPI_Master_Init(void)
+static void SPI_SetState(SPI_MasterState new_state)
 {
+    spi_state = new_state;
+
+    state_enter_tick = HAL_GetTick();
+}
+
+
+static bool SPI_HasTimedOut(uint32_t timeout_ms)
+{
+    return (uint32_t)(HAL_GetTick() - state_enter_tick)
+           >= timeout_ms;
+}
+
+
+/* ======================================================
+   READY AUTHORIZATION
+====================================================== */
+
+/*
+ * Atomically consume one READY authorization.
+ *
+ * An interrupt from the previous transaction must not
+ * restore a stale authorization after this operation.
+ */
+
+static bool SPI_TryClaimReady(void)
+{
+    bool claimed = false;
+
+    uint32_t primask = __get_PRIMASK();
+
+    __disable_irq();
+
+    if (ready_credit != 0U)
+    {
+        /*
+         * Discard a pending falling-edge event belonging
+         * to the previous authorization.
+         */
+        __HAL_GPIO_EXTI_CLEAR_FALLING_IT(SPI_READY_Pin);
+
+        if (SPI_IsReady())
+        {
+            ready_credit = 0U;
+
+            SPI_CS_Low();
+
+            claimed = true;
+        }
+    }
+
+    __set_PRIMASK(primask);
+
+    return claimed;
+}
+
+
+/* ======================================================
+   ERROR HANDLING
+====================================================== */
+
+/*
+ * Communication errors are latched.
+ *
+ * No new transfer is accepted after an error.
+ * Recovery requires controlled reinitialization/reset
+ * of both communication endpoints.
+ */
+
+static void SPI_Fail(
+    SPI_MasterError error,
+    bool abort_transfer
+)
+{
+    diagnostics.error = error;
+
+    if (abort_transfer)
+    {
+        if (irq_failed != 0U)
+        {
+            diagnostics.hal_error = irq_hal_error;
+        }
+        else
+        {
+            diagnostics.hal_error =
+                HAL_SPI_GetError(&hspi1);
+        }
+    }
+
+    SPI_SetState(SPI_MASTER_ERROR);
+
+    /*
+     * Terminate selection of the ESP32.
+     * Any incomplete block must be rejected by the slave.
+     */
     SPI_CS_High();
 
-    first_transfer = 1;
+    if (abort_transfer)
+    {
+        diagnostics.abort_status =
+            (uint32_t)HAL_SPI_Abort(&hspi1);
+    }
 
-    spi_state = SPI_MASTER_IDLE;
-
-    spi_error = 0;
-
-    spi_complete = 0;
-
-    current_length = 0;
-
-    memset(spi_tx_buffer, 0, sizeof(spi_tx_buffer));
-
-    memset(spi_rx_buffer, 0, sizeof(spi_rx_buffer));
+    /*
+     * Even if abort fails, the driver remains in ERROR
+     * and the DMA buffer is never reused.
+     */
 }
 
 
-/* -------------------------------------------------------
-   START TRANSFER
-------------------------------------------------------- */
+/* ======================================================
+   INITIALIZATION
+====================================================== */
 
-uint8_t SPI_Master_Start(uint8_t *data, uint16_t length)
+bool SPI_Master_Init(void)
 {
-    if (data == NULL)
-        return 0;
-
-    if (length == 0 || length > SPI_BLOCK_SIZE)
-        return 0;
-
-    if (spi_state != SPI_MASTER_IDLE &&
-        spi_state != SPI_MASTER_COMPLETE)
-        return 0;
-
-    memcpy(spi_tx_buffer, data, length);
-    memset(spi_rx_buffer, 0, length);
-
-    current_length = length;
-
-    spi_complete = 0;
-    spi_error = 0;
-
-    if (first_transfer)
+    /*
+     * This function is startup-only.
+     * Do not use it to recover an active driver.
+     */
+    if (init_called)
     {
-        spi_state = SPI_MASTER_WAIT_READY_HIGH;
-        first_transfer = 0;
-    }
-    else
-    {
-        spi_state = SPI_MASTER_WAIT_READY_LOW;
+        return false;
     }
 
-    return 1;
+    init_called = true;
+
+    SPI_CS_High();
+
+    memset(&diagnostics, 0, sizeof(diagnostics));
+
+    /*
+     * Verify that the generated peripheral configuration
+     * matches the driver's requirements.
+     */
+
+    if ((hspi1.Instance != SPI1) ||
+        (hspi1.Init.Mode != SPI_MODE_MASTER) ||
+        (hspi1.Init.Direction != SPI_DIRECTION_2LINES_TXONLY) ||
+        (hspi1.Init.DataSize != SPI_DATASIZE_8BIT) ||
+        (hspi1.Init.CLKPolarity != SPI_POLARITY_LOW) ||
+        (hspi1.Init.CLKPhase != SPI_PHASE_2EDGE) ||
+        (hspi1.Init.FirstBit != SPI_FIRSTBIT_MSB) ||
+        (hspi1.Init.NSS != SPI_NSS_SOFT) ||
+        (hspi1.hdmatx == NULL) ||
+        (HAL_SPI_GetState(&hspi1) != HAL_SPI_STATE_READY))
+    {
+        SPI_Fail(SPI_MASTER_ERR_CONFIG, false);
+
+        return false;
+    }
+
+    /*
+     * Initialize the interrupt-shared variables.
+     */
+
+    uint32_t primask = __get_PRIMASK();
+
+    __disable_irq();
+
+    __HAL_GPIO_EXTI_CLEAR_FALLING_IT(SPI_READY_Pin);
+
+    ready_credit = 1U;
+
+    irq_complete = 0U;
+    irq_failed = 0U;
+    irq_hal_error = 0U;
+
+    __set_PRIMASK(primask);
+
+    SPI_SetState(SPI_MASTER_IDLE);
+
+    return true;
 }
 
 
-/* -------------------------------------------------------
-   MAIN PROCESSING FUNCTION
-   Call frequently from main loop.
-------------------------------------------------------- */
+/* ======================================================
+   SUBMIT A NEW BLOCK
+====================================================== */
+
+bool SPI_Master_Start(
+    const uint8_t *data,
+    uint16_t length
+)
+{
+    if (!init_called)
+    {
+        return false;
+    }
+
+    if (data == NULL)
+    {
+        return false;
+    }
+
+    /*
+     * Both microcontrollers use fixed-size transactions.
+     */
+
+    if (length != SPI_BLOCK_SIZE)
+    {
+        return false;
+    }
+
+    /*
+     * Never overwrite a pending or active DMA buffer.
+     */
+
+    if ((spi_state != SPI_MASTER_IDLE) &&
+        (spi_state != SPI_MASTER_COMPLETE))
+    {
+        return false;
+    }
+
+    /*
+     * Copying transfers ownership to the driver.
+     * The application can reuse its original buffer
+     * after this function returns.
+     */
+
+    memcpy(
+        spi_tx_buffer,
+        data,
+        SPI_BLOCK_SIZE
+    );
+
+    irq_complete = 0U;
+    irq_failed = 0U;
+    irq_hal_error = 0U;
+
+    memset(&diagnostics, 0, sizeof(diagnostics));
+
+    SPI_SetState(SPI_MASTER_WAIT_READY);
+
+    return true;
+}
+
+
+/* ======================================================
+   NON-BLOCKING STATE MACHINE
+====================================================== */
 
 void SPI_Master_Process(void)
 {
@@ -149,108 +357,197 @@ void SPI_Master_Process(void)
 
     switch (spi_state)
     {
+        /* ----------------------------------------------
+           Inactive states
+        ---------------------------------------------- */
+
         case SPI_MASTER_IDLE:
+
         case SPI_MASTER_COMPLETE:
+
         case SPI_MASTER_ERROR:
-            break;
-
-        /* Wait until ESP32 releases the previous transaction */
-        case SPI_MASTER_WAIT_READY_LOW:
-
-            if (!SPI_IsReady())
-            {
-                spi_state = SPI_MASTER_WAIT_READY_HIGH;
-            }
 
             break;
 
-        /* Wait until ESP32 queues the next transaction */
-        case SPI_MASTER_WAIT_READY_HIGH:
 
-            if (SPI_IsReady())
+        /* ----------------------------------------------
+           Wait for ESP32 authorization
+        ---------------------------------------------- */
+
+        case SPI_MASTER_WAIT_READY:
+
+            if (SPI_HasTimedOut(SPI_READY_TIMEOUT_MS))
             {
-                SPI_CS_Low();
-
-                status = HAL_SPI_TransmitReceive_DMA(
-                    &hspi1,
-                    spi_tx_buffer,
-                    spi_rx_buffer,
-                    current_length
+                SPI_Fail(
+                    SPI_MASTER_ERR_READY_TIMEOUT,
+                    false
                 );
 
-                if (status == HAL_OK)
+                break;
+            }
+
+            if (SPI_TryClaimReady())
+            {
+                /*
+                 * Set the active state before starting DMA.
+                 */
+                SPI_SetState(SPI_MASTER_TRANSFER);
+
+                status = HAL_SPI_Transmit_DMA(
+                    &hspi1,
+                    spi_tx_buffer,
+                    SPI_BLOCK_SIZE
+                );
+
+                diagnostics.start_status =
+                    (uint32_t)status;
+
+                if (status != HAL_OK)
                 {
-                    spi_state = SPI_MASTER_TRANSFER;
-                }
-                else
-                {
-                    SPI_CS_High();
-                    spi_error = 1;
-                    spi_state = SPI_MASTER_ERROR;
+                    SPI_Fail(
+                        SPI_MASTER_ERR_HAL_START,
+                        true
+                    );
                 }
             }
 
             break;
+
+
+        /* ----------------------------------------------
+           Wait for SPI completion
+        ---------------------------------------------- */
 
         case SPI_MASTER_TRANSFER:
+        {
+            uint8_t failed;
+            uint8_t complete;
 
-            if (spi_error)
+            /*
+             * Obtain a consistent snapshot of the
+             * interrupt event flags.
+             */
+
+            uint32_t primask = __get_PRIMASK();
+
+            __disable_irq();
+
+            failed = irq_failed;
+            complete = irq_complete;
+
+            __set_PRIMASK(primask);
+
+            /*
+             * Errors take priority over completion.
+             */
+
+            if (failed != 0U)
             {
-                SPI_CS_High();
-                spi_state = SPI_MASTER_ERROR;
+                SPI_Fail(
+                    SPI_MASTER_ERR_HAL_TRANSFER,
+                    true
+                );
+
+                break;
             }
-            else if (spi_complete)
+
+            if (complete != 0U)
             {
-                spi_complete = 0;
-                spi_state = SPI_MASTER_COMPLETE;
+                SPI_SetState(SPI_MASTER_COMPLETE);
+
+                break;
+            }
+
+            if (SPI_HasTimedOut(SPI_TRANSFER_TIMEOUT_MS))
+            {
+                SPI_Fail(
+                    SPI_MASTER_ERR_TRANSFER_TIMEOUT,
+                    true
+                );
             }
 
             break;
+        }
+
+
+        /* ----------------------------------------------
+           Unexpected state
+        ---------------------------------------------- */
 
         default:
 
-            SPI_CS_High();
-            spi_error = 1;
-            spi_state = SPI_MASTER_ERROR;
+            SPI_Fail(
+                SPI_MASTER_ERR_INVALID_STATE,
+                true
+            );
 
             break;
     }
 }
 
 
-/* -------------------------------------------------------
-   DMA CALLBACK
-------------------------------------------------------- */
+/* ======================================================
+   SPI COMPLETION CALLBACK
+====================================================== */
 
-void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)
+/*
+ * Called by the STM32U5 HAL after the SPI transmission
+ * has completed.
+ *
+ * The normal-mode DMA completion path enables the
+ * SPI End Of Transfer interrupt before calling this
+ * application callback.
+ */
+
+void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi)
 {
-    if (hspi->Instance == SPI1)
+    if (hspi == &hspi1)
     {
         SPI_CS_High();
 
-        spi_complete = 1;
+        irq_complete = 1U;
     }
 }
 
 
-/* -------------------------------------------------------
-   ERROR CALLBACK
-------------------------------------------------------- */
+/* ======================================================
+   SPI ERROR CALLBACK
+====================================================== */
 
 void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *hspi)
 {
-    if (hspi->Instance == SPI1)
+    if (hspi == &hspi1)
     {
-        SPI_CS_High();
+        irq_hal_error = HAL_SPI_GetError(hspi);
 
-        spi_error = 1;
+        irq_failed = 1U;
     }
 }
 
 
-/* -------------------------------------------------------
-   STATE ACCESSORS
-------------------------------------------------------- */
+/* ======================================================
+   READY FALLING-EDGE CALLBACK
+====================================================== */
+
+/*
+ * Called when the ESP32 deasserts READY.
+ *
+ * The event remains recorded even if the application
+ * does not immediately submit another block.
+ */
+
+void HAL_GPIO_EXTI_Falling_Callback(uint16_t GPIO_Pin)
+{
+    if (GPIO_Pin == SPI_READY_Pin)
+    {
+        ready_credit = 1U;
+    }
+}
+
+
+/* ======================================================
+   PUBLIC STATUS FUNCTIONS
+====================================================== */
 
 SPI_MasterState SPI_Master_GetState(void)
 {
@@ -258,34 +555,21 @@ SPI_MasterState SPI_Master_GetState(void)
 }
 
 
-uint8_t SPI_Master_IsBusy(void)
+bool SPI_Master_IsBusy(void)
 {
-    return (
-        spi_state == SPI_MASTER_WAIT_READY_LOW ||
-        spi_state == SPI_MASTER_WAIT_READY_HIGH ||
-        spi_state == SPI_MASTER_TRANSFER
-    );
+    return
+        (spi_state == SPI_MASTER_WAIT_READY) ||
+        (spi_state == SPI_MASTER_TRANSFER);
 }
 
 
-uint8_t SPI_Master_HasError(void)
+bool SPI_Master_HasError(void)
 {
-    return spi_error;
+    return spi_state == SPI_MASTER_ERROR;
 }
 
 
-void SPI_Master_ClearError(void)
+SPI_MasterDiagnostics SPI_Master_GetDiagnostics(void)
 {
-    if (spi_state == SPI_MASTER_ERROR)
-    {
-        spi_error = 0;
-
-        spi_complete = 0;
-
-        spi_state = SPI_MASTER_IDLE;
-
-        SPI_CS_High();
-
-        HAL_SPI_Abort(&hspi1);
-    }
+    return diagnostics;
 }
