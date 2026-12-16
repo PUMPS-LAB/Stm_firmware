@@ -1,0 +1,40 @@
+# Build directories
+/Debug/
+/Release/
+/build/
+
+# Compiled objects and dependencies
+*.o
+*.obj
+*.d
+*.su
+*.cyclo
+*.a
+
+# Firmware binaries
+*.elf
+*.hex
+*.bin
+*.map
+*.list
+*.axf
+
+# Eclipse workspace metadata
+.metadata/
+RemoteSystemsTempFiles/
+
+# Local debug configurations
+*.launch
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+*~
+
+# Logs
+*.log
+
+# Operating system files
+.DS_Store
+Thumbs.db
