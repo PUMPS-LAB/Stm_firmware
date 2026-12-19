@@ -68,10 +68,11 @@ void Error_Handler(void);
 #define UCPD_DBn_GPIO_Port GPIOB
 #define SPI_CS_Pin GPIO_PIN_6
 #define SPI_CS_GPIO_Port GPIOB
-#define SPI_READY_GPIO_Port GPIOA
-#define SPI_READY_Pin GPIO_PIN_8
 
 /* USER CODE BEGIN Private defines */
+
+#define SPI_READY_GPIO_Port GPIOA
+#define SPI_READY_Pin GPIO_PIN_8
 
 /* USER CODE END Private defines */
 
